@@ -161,15 +161,15 @@ def generate_response(
     profile = ctx.format_long_term()
     if profile:
         system_parts.append(f"\n{profile}")
-    messages = [{"role": "system", "content": "\n".join(system_parts)}]
+    messages: list[dict] = [{"role": "system", "content": "\n".join(system_parts)}]
     for turn in ctx.working:
         messages.append({"role": turn.role, "content": turn.content})
     if not any(m.get("content") == user_message for m in messages):
         messages.append({"role": "user", "content": user_message})
-    resp = client.chat.completions.create(
-        model=model, temperature=0.3, max_tokens=150, messages=messages,
+    resp = client.responses.create(
+        model=model, temperature=0.3, max_output_tokens=150, input=messages,
     )
-    return resp.choices[0].message.content or "(no response)"
+    return resp.output_text or "(no response)"
 
 
 # ══════════════════════════════════════════════════════════════════

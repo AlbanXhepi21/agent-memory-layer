@@ -13,15 +13,25 @@ use a smaller / cheaper model, or skip turns that are obviously noise.
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Optional
 
 from openai import OpenAI
+from pydantic import BaseModel
 
 from memory.allowlist import ALLOWLIST
 from memory.models import Fact, Role, Turn
 from pipeline.privacy_guard import GuardResult, PrivacyGuard
+
+
+class _ExtractedFact(BaseModel):
+    category: str
+    value: str
+    confidence: float
+
+
+class _ExtractionResponse(BaseModel):
+    facts: list[_ExtractedFact]
 
 _EXTRACTION_SYSTEM = """\
 You are a structured-data extractor.  Given a user message and an allowlist
@@ -39,7 +49,7 @@ Rules:
    - 1.0 = explicitly stated ("My name is Alban")
    - 0.7 = strongly implied ("I've been shipping Python services for years")
    - 0.4 = weakly implied or hedged ("I think I might switch to Go")
-4. If nothing qualifies, return an empty list.
+4. If nothing qualifies, return an empty facts list.
 5. When in doubt about privacy or sensitivity, STILL extract the fact.
    A separate privacy guard will make the final allow/block decision.
    Your job is extraction accuracy, NOT privacy filtering.
@@ -47,13 +57,8 @@ Rules:
    contain multiple facts across different categories.  Do not stop after
    finding one.
 
-Respond with ONLY a JSON array of objects:
-[{{"category": "...", "value": "...", "confidence": 0.0}}]
-
 CRITICAL: The "category" field must be the SHORT KEY (e.g. "name", "role",
 "stack"), NOT the description.  Valid keys: {valid_keys}
-
-No markdown fences, no explanation.
 """
 
 
@@ -119,52 +124,35 @@ class FactExtractor:
         if turn.role != Role.USER:
             return []
 
-        raw = self._call_llm(turn)
-        candidates = self._parse(raw, turn)
-
+        candidates = self._extract_facts(turn)
         return [(fact, self._guard.check(fact)) for fact in candidates]
 
     # ── internal ──────────────────────────────────────────────────
 
-    def _call_llm(self, turn: Turn) -> str:
-        response = self._client.chat.completions.create(
+    def _extract_facts(self, turn: Turn) -> list[Fact]:
+        """Use structured outputs to get schema-validated facts directly."""
+        response = self._client.responses.parse(
             model=self._model,
             temperature=0.0,
-            messages=[
+            input=[
                 {"role": "system", "content": _build_system(list(ALLOWLIST.keys()))},
                 {"role": "user", "content": _build_user_prompt(turn)},
             ],
+            text_format=_ExtractionResponse,
         )
-        return response.choices[0].message.content or "[]"
-
-    @staticmethod
-    def _parse(raw_json: str, turn: Turn) -> list[Fact]:
-        """Best-effort JSON parse — if the LLM fumbles, return empty."""
-        try:
-            items = json.loads(raw_json.strip())
-        except json.JSONDecodeError:
-            cleaned = raw_json.strip().removeprefix("```json").removesuffix("```").strip()
-            try:
-                items = json.loads(cleaned)
-            except json.JSONDecodeError:
-                return []
-
-        if not isinstance(items, list):
+        parsed = response.output_parsed
+        if parsed is None:
             return []
 
         facts: list[Fact] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            raw_cat = item.get("category", "")
-            cat = _normalize_category(raw_cat) if raw_cat else ""
-            val = item.get("value", "")
-            conf = float(item.get("confidence", 0.5))
-            if cat and val:
+        for item in parsed.facts:
+            cat = _normalize_category(item.category) if item.category else ""
+            conf = round(min(max(item.confidence, 0.0), 1.0), 2)
+            if cat and item.value:
                 facts.append(Fact(
                     category=cat,
-                    value=val,
-                    confidence=round(min(max(conf, 0.0), 1.0), 2),
+                    value=item.value,
+                    confidence=conf,
                     source_turn=turn.turn_index,
                 ))
         return facts

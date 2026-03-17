@@ -15,15 +15,20 @@ This keeps cost low while catching contextual sensitivity that regex can't see:
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from typing import Optional
 
 from openai import OpenAI
+from pydantic import BaseModel
 
 from memory.allowlist import ALLOWLIST, BLOCKED_CATEGORIES
 from memory.models import Fact, GuardTier
+
+
+class _GuardVerdict(BaseModel):
+    safe: bool
+    reason: Optional[str] = None
 
 # ── Tier 1 patterns ──────────────────────────────────────────────────
 
@@ -74,9 +79,6 @@ A fact is SAFE only if the value is purely about the user's own:
 
 When in doubt, block.  It is better to reject a borderline fact than to store
 someone else's personal information.
-
-Respond with ONLY a JSON object, no markdown:
-{"safe": true} or {"safe": false, "reason": "brief explanation"}
 """
 
 
@@ -158,35 +160,25 @@ class PrivacyGuard:
                 f"or other sensitive content?\n\n"
                 f"Is this safe to store?"
             )
-            response = self._client.chat.completions.create(
+            response = self._client.responses.parse(
                 model=self._model,
                 temperature=0.0,
-                max_tokens=100,
-                messages=[
+                input=[
                     {"role": "system", "content": _GUARD_SYSTEM},
                     {"role": "user", "content": prompt},
                 ],
+                text_format=_GuardVerdict,
             )
-            raw = response.choices[0].message.content or '{"safe": true}'
-            verdict = self._parse_verdict(raw)
-            if not verdict["safe"]:
+            verdict = response.output_parsed
+            if verdict is None:
+                return GuardResult(True, reason="refusal — fail-open", tier=GuardTier.TIER_3)
+            if not verdict.safe:
                 return GuardResult(
                     False,
-                    verdict.get("reason", "LLM flagged as unsafe"),
+                    verdict.reason or "LLM flagged as unsafe",
                     GuardTier.TIER_3,
                 )
             return GuardResult(True, tier=GuardTier.TIER_3)
 
         except Exception as e:
             return GuardResult(True, reason=f"tier-3 error (fail-open): {e}", tier=GuardTier.TIER_3)
-
-    @staticmethod
-    def _parse_verdict(raw: str) -> dict:
-        try:
-            return json.loads(raw.strip())
-        except json.JSONDecodeError:
-            cleaned = raw.strip().removeprefix("```json").removesuffix("```").strip()
-            try:
-                return json.loads(cleaned)
-            except json.JSONDecodeError:
-                return {"safe": True}

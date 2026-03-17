@@ -17,14 +17,18 @@ could be batched with extraction into a single call.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
-from typing import Optional
 
 from openai import OpenAI
+from pydantic import BaseModel
 
 from memory.allowlist import ALLOWLIST
 from memory.models import Intent
+
+
+class _IntentResponse(BaseModel):
+    intent: str
+    categories: list[str]
 
 _INTENT_SYSTEM = """\
 You analyse user messages for memory-management requests.
@@ -33,14 +37,10 @@ certain information.
 
 Known memory categories: {categories}
 
-If the user wants to DELETE specific information, respond:
-{{"intent": "purge", "categories": ["category1", "category2"]}}
-
-If the user wants to DELETE ALL stored information, respond:
-{{"intent": "purge_all", "categories": []}}
-
-If there is NO memory-management request, respond:
-{{"intent": "none", "categories": []}}
+Classify the user's intent:
+- "purge" with specific categories if the user wants to DELETE specific info
+- "purge_all" with empty categories if the user wants to DELETE ALL stored info
+- "none" with empty categories if there is NO memory-management request
 
 Rules:
 - "forget my name" → purge ["name"]
@@ -49,8 +49,6 @@ Rules:
 - "I don't want you to know my role" → purge ["role"]
 - Normal conversation (even mentioning memory) → none
 - "what do you remember?" is NOT a deletion request → none
-
-Respond with ONLY the JSON object, no markdown.
 """
 
 
@@ -71,38 +69,25 @@ class IntentDetector:
     def detect(self, message: str) -> MemoryIntent:
         """Detect memory-management intent from a user message."""
         try:
-            response = self._client.chat.completions.create(
+            response = self._client.responses.parse(
                 model=self._model,
                 temperature=0.0,
-                max_tokens=80,
-                messages=[
+                input=[
                     {"role": "system", "content": self._system},
                     {"role": "user", "content": message},
                 ],
+                text_format=_IntentResponse,
             )
-            raw = response.choices[0].message.content or '{"intent": "none"}'
-            return self._parse(raw)
-        except Exception:
-            return MemoryIntent()
-
-    @staticmethod
-    def _parse(raw: str) -> MemoryIntent:
-        try:
-            data = json.loads(raw.strip())
-        except json.JSONDecodeError:
-            cleaned = raw.strip().removeprefix("```json").removesuffix("```").strip()
-            try:
-                data = json.loads(cleaned)
-            except json.JSONDecodeError:
+            parsed = response.output_parsed
+            if parsed is None:
                 return MemoryIntent()
 
-        raw_intent = data.get("intent", "none")
-        categories = data.get("categories", [])
+            try:
+                intent = Intent(parsed.intent)
+            except ValueError:
+                return MemoryIntent()
 
-        try:
-            intent = Intent(raw_intent)
-        except ValueError:
+            valid_cats = [c for c in parsed.categories if c in ALLOWLIST]
+            return MemoryIntent(intent=intent, categories=valid_cats)
+        except Exception:
             return MemoryIntent()
-
-        valid_cats = [c for c in categories if c in ALLOWLIST]
-        return MemoryIntent(intent=intent, categories=valid_cats)
